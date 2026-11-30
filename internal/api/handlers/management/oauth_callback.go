@@ -74,6 +74,12 @@ func (h *Handler) handleOAuthCallback(c *gin.Context, req oauthCallbackRequest) 
 		}
 	}
 
+	// Claude's manual login shows "code#state"; the state may come only from there.
+	fragmentState := codeFragmentState(code)
+	if state == "" {
+		state = fragmentState
+	}
+
 	if state == "" {
 		c.JSON(http.StatusBadRequest, gin.H{"status": "error", "error": "state is required"})
 		return
@@ -119,6 +125,10 @@ func (h *Handler) handleOAuthCallback(c *gin.Context, req oauthCallbackRequest) 
 		c.JSON(http.StatusBadRequest, gin.H{"status": "error", "error": "provider does not match state"})
 		return
 	}
+	if canonicalProvider == "anthropic" && fragmentState != "" && fragmentState != state {
+		c.JSON(http.StatusBadRequest, gin.H{"status": "error", "error": "state in pasted code does not match state"})
+		return
+	}
 
 	if _, errWrite := WriteOAuthCallbackFileForPendingSession(h.cfg.AuthDir, canonicalProvider, state, code, errMsg); errWrite != nil {
 		if errors.Is(errWrite, errOAuthSessionNotPending) {
@@ -136,6 +146,15 @@ func (h *Handler) handleOAuthCallback(c *gin.Context, req oauthCallbackRequest) 
 	}
 
 	c.JSON(http.StatusOK, gin.H{"status": "ok"})
+}
+
+// codeFragmentState returns the part after '#' in a pasted "code#state", or "".
+func codeFragmentState(code string) string {
+	_, fragment, found := strings.Cut(code, "#")
+	if !found {
+		return ""
+	}
+	return strings.TrimSpace(fragment)
 }
 
 func firstNonEmpty(values ...string) string {
