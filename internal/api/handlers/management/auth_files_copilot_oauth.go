@@ -32,7 +32,7 @@ func (h *Handler) requestCopilotToken(c *gin.Context) {
 	}
 
 	device.ExpiresIn = min(device.ExpiresIn, int(oauthSessionTTL/time.Second))
-	RegisterOAuthSessionWithProxy(state, copilot.Provider, sessionProxyURL)
+	RegisterDeviceOAuthSessionWithProxy(state, copilot.Provider, sessionProxyURL)
 	response := gin.H{
 		"status": "ok", "state": state, "flow": "device",
 		"url": device.VerificationURI, "user_code": device.UserCode, "expires_in": device.ExpiresIn,
