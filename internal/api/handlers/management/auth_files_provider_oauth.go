@@ -62,6 +62,21 @@ type claudeOAuthService interface {
 	CreateTokenStorage(bundle *claude.ClaudeAuthBundle) *claude.ClaudeTokenStorage
 }
 
+// claudeManualOAuthService is the redirect-aware half of claude.ClaudeAuth used by
+// the manual (paste "code#state") flow. It is asserted at runtime so test doubles
+// for the default localhost flow do not have to implement it.
+type claudeManualOAuthService interface {
+	GenerateAuthURLWithRedirect(state string, pkceCodes *claude.PKCECodes, redirectURI string) (string, string, error)
+	ExchangeCodeForTokensWithRedirect(ctx context.Context, code, state string, pkceCodes *claude.PKCECodes, redirectURI string) (*claude.ClaudeAuthBundle, error)
+}
+
+// codexDeviceOAuthService runs the Codex device code sign-in (no localhost callback).
+type codexDeviceOAuthService interface {
+	RequestDeviceCode(ctx context.Context) (*codex.DeviceCode, error)
+	WaitForDeviceAuthorization(ctx context.Context, device *codex.DeviceCode) (*codex.CodexAuthBundle, error)
+	CreateTokenStorage(bundle *codex.CodexAuthBundle) *codex.CodexTokenStorage
+}
+
 type kimiOAuthService interface {
 	StartDeviceFlow(ctx context.Context) (*kimi.DeviceCodeResponse, error)
 	WaitForAuthorization(ctx context.Context, deviceCode *kimi.DeviceCodeResponse) (*kimi.KimiAuthBundle, error)
@@ -83,6 +98,9 @@ type metaOAuthService interface {
 var (
 	newClaudeOAuthService = func(cfg *config.Config, proxyURL string) claudeOAuthService {
 		return claude.NewClaudeAuthWithProxyURL(cfg, proxyURL)
+	}
+	newCodexDeviceOAuthService = func(cfg *config.Config) codexDeviceOAuthService {
+		return codex.NewCodexAuth(cfg)
 	}
 	newKimiOAuthService = func(cfg *config.Config, domain string) kimiOAuthService {
 		return kimi.NewKimiAuthWithDomain(cfg, domain)
@@ -107,9 +125,39 @@ func bindOAuthSessionTarget(c *gin.Context, state string, respPayload gin.H) (oa
 	return sessionTarget, true
 }
 
+// Messages surfaced through get-auth-status for the Codex device flow.
+const (
+	codexDeviceSignInHint      = "device code sign-in may need to be enabled in ChatGPT settings or by the workspace owner"
+	codexDeviceExpiredMessage  = "Codex device code expired before sign-in finished. Start a new sign-in; if the code was not accepted, " + codexDeviceSignInHint
+	claudeManualWaitTimeout    = 10 * time.Minute
+	claudeCallbackWaitTimeout  = 5 * time.Minute
+	claudeManualFlowName       = "manual"
+	codexDeviceFlowName        = "device"
+	codexDeviceSessionProvider = "codex"
+)
+
+// isManualOAuthRequest reports whether the caller asked for the paste-the-code
+// flow with ?manual=1 or ?manual=true.
+func isManualOAuthRequest(c *gin.Context) bool {
+	if c == nil {
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(c.Query("manual"))) {
+	case "1", "true":
+		return true
+	default:
+		return false
+	}
+}
+
+// RequestAnthropicToken starts a Claude OAuth session. By default the redirect is
+// the localhost callback. With ?manual=1 the redirect is Anthropic's hosted code
+// page: the user copies the shown "code#state" and posts it to oauth-callback,
+// and the exchange reuses that same redirect.
 func (h *Handler) RequestAnthropicToken(c *gin.Context) {
 	ctx := context.Background()
 	ctx = PopulateAuthContext(ctx, c)
+	manual := isManualOAuthRequest(c)
 
 	fmt.Println("Initializing Claude authentication...")
 
@@ -134,8 +182,22 @@ func (h *Handler) RequestAnthropicToken(c *gin.Context) {
 	// Initialize Claude auth service
 	anthropicAuth := newClaudeOAuthService(cfg, sessionProxyURL)
 
+	var manualAuth claudeManualOAuthService
+	if manual {
+		var okManual bool
+		if manualAuth, okManual = anthropicAuth.(claudeManualOAuthService); !okManual {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "manual claude sign-in is not supported"})
+			return
+		}
+	}
+
 	// Generate authorization URL (then override redirect_uri to reuse server port)
-	authURL, state, err := anthropicAuth.GenerateAuthURL(state, pkceCodes)
+	var authURL string
+	if manual {
+		authURL, state, err = manualAuth.GenerateAuthURLWithRedirect(state, pkceCodes, claude.ManualRedirectURI)
+	} else {
+		authURL, state, err = anthropicAuth.GenerateAuthURL(state, pkceCodes)
+	}
 	if err != nil {
 		log.Errorf("Failed to generate authorization URL: %v", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to generate authorization url"})
@@ -144,9 +206,13 @@ func (h *Handler) RequestAnthropicToken(c *gin.Context) {
 
 	RegisterOAuthSessionWithProxy(state, "anthropic", sessionProxyURL)
 	respPayload := gin.H{"status": "ok", "url": authURL, "state": state}
+	if manual {
+		respPayload["flow"] = claudeManualFlowName
+	}
 	bindOAuthSessionTarget(c, state, respPayload)
 
-	isWebUI := isWebUIRequest(c)
+	// The manual flow never redirects to localhost, so it needs no forwarder.
+	isWebUI := !manual && isWebUIRequest(c)
 	var forwarder *callbackForwarder
 	if isWebUI {
 		targetURL, errTarget := h.managementCallbackURL("/anthropic/callback")
@@ -192,8 +258,12 @@ func (h *Handler) RequestAnthropicToken(c *gin.Context) {
 		}
 
 		fmt.Println("Waiting for authentication callback...")
-		// Wait up to 5 minutes
-		resultMap, errWait := waitForFile(waitFile, 5*time.Minute)
+		// A pasted code takes a human round trip, so the manual flow waits longer.
+		waitTimeout := claudeCallbackWaitTimeout
+		if manual {
+			waitTimeout = claudeManualWaitTimeout
+		}
+		resultMap, errWait := waitForFile(waitFile, waitTimeout)
 		if errWait != nil {
 			if errors.Is(errWait, errOAuthSessionNotPending) {
 				return
@@ -219,8 +289,15 @@ func (h *Handler) RequestAnthropicToken(c *gin.Context) {
 		rawCode := resultMap["code"]
 		code := strings.Split(rawCode, "#")[0]
 
-		// Exchange code for tokens using internal auth service
-		bundle, errExchange := anthropicAuth.ExchangeCodeForTokens(ctx, code, state, pkceCodes)
+		// Exchange code for tokens using internal auth service. The redirect must
+		// match the one in the authorization URL.
+		var bundle *claude.ClaudeAuthBundle
+		var errExchange error
+		if manual {
+			bundle, errExchange = manualAuth.ExchangeCodeForTokensWithRedirect(ctx, code, state, pkceCodes, claude.ManualRedirectURI)
+		} else {
+			bundle, errExchange = anthropicAuth.ExchangeCodeForTokens(ctx, code, state, pkceCodes)
+		}
 		if errExchange != nil {
 			authErr := claude.NewAuthenticationError(claude.ErrCodeExchangeFailed, errExchange)
 			log.Errorf("Failed to exchange authorization code for tokens: %s", redactSessionProxyInString(authErr.Error(), sessionProxyURL))
@@ -257,7 +334,9 @@ func (h *Handler) RequestAnthropicToken(c *gin.Context) {
 			Storage:  tokenStorage,
 			Metadata: metadata,
 		}
-		savedPath, okSaved := h.commitAndCompleteBuiltinOAuthSession(ctx, state, "anthropic", sessionProxyURL, record, "Failed to save authentication tokens", false)
+		// The manual flow tracks the save outcome so get-auth-status returns auth_id,
+		// as the Codex flows do; the localhost flow keeps its original behavior.
+		savedPath, okSaved := h.commitAndCompleteBuiltinOAuthSession(ctx, state, "anthropic", sessionProxyURL, record, "Failed to save authentication tokens", manual)
 		if !okSaved {
 			return
 		}
@@ -381,44 +460,7 @@ func (h *Handler) RequestCodexToken(c *gin.Context) {
 			return
 		}
 
-		// Extract additional info for filename generation
-		claims, _ := codex.ParseJWTToken(bundle.TokenData.IDToken)
-		planType := ""
-		if bundle != nil && strings.TrimSpace(bundle.TokenData.PlanType) != "" {
-			planType = strings.TrimSpace(bundle.TokenData.PlanType)
-		}
-		hashAccountID := ""
-		if claims != nil {
-			if pt := strings.TrimSpace(claims.CodexAuthInfo.ChatgptPlanType); pt != "" {
-				planType = pt
-			}
-			if accountID := claims.GetAccountID(); accountID != "" {
-				digest := sha256.Sum256([]byte(accountID))
-				hashAccountID = hex.EncodeToString(digest[:])[:8]
-			}
-		}
-		if planType == "" {
-			planType = codex.DefaultPlanType
-		}
-
-		// Create token storage and persist
-		tokenStorage := openaiAuth.CreateTokenStorage(bundle)
-		tokenStorage.PlanType = planType
-		fileName := codex.CredentialFileName(tokenStorage.Email, planType, hashAccountID, true)
-		record := &coreauth.Auth{
-			ID:       fileName,
-			Provider: "codex",
-			FileName: fileName,
-			Storage:  tokenStorage,
-			Metadata: map[string]any{
-				"email":      tokenStorage.Email,
-				"account_id": tokenStorage.AccountID,
-				"plan_type":  planType,
-			},
-			Attributes: map[string]string{
-				"plan_type": planType,
-			},
-		}
+		record := buildCodexOAuthRecord(bundle, openaiAuth.CreateTokenStorage(bundle))
 		savedPath, okSaved := h.commitAndCompleteBuiltinOAuthSession(ctx, state, "codex", sessionProxyURL, record, "Failed to save authentication tokens", true)
 		if !okSaved {
 			return
@@ -435,6 +477,120 @@ func (h *Handler) RequestCodexToken(c *gin.Context) {
 		respPayload["target_auth_id"] = sessionTarget.AuthID
 	}
 	c.JSON(200, respPayload)
+}
+
+// buildCodexOAuthRecord turns an exchanged Codex bundle into the auth record both
+// the localhost and device flows save: plan and account hash come from the ID
+// token, the file name is codex-<hash>-<email>-<plan>.json.
+func buildCodexOAuthRecord(bundle *codex.CodexAuthBundle, tokenStorage *codex.CodexTokenStorage) *coreauth.Auth {
+	planType := ""
+	hashAccountID := ""
+	if bundle != nil {
+		planType = strings.TrimSpace(bundle.TokenData.PlanType)
+		if claims, _ := codex.ParseJWTToken(bundle.TokenData.IDToken); claims != nil {
+			if pt := strings.TrimSpace(claims.CodexAuthInfo.ChatgptPlanType); pt != "" {
+				planType = pt
+			}
+			if accountID := claims.GetAccountID(); accountID != "" {
+				digest := sha256.Sum256([]byte(accountID))
+				hashAccountID = hex.EncodeToString(digest[:])[:8]
+			}
+		}
+	}
+	if planType == "" {
+		planType = codex.DefaultPlanType
+	}
+
+	tokenStorage.PlanType = planType
+	fileName := codex.CredentialFileName(tokenStorage.Email, planType, hashAccountID, true)
+	return &coreauth.Auth{
+		ID:       fileName,
+		Provider: "codex",
+		FileName: fileName,
+		Storage:  tokenStorage,
+		Metadata: map[string]any{
+			"email":      tokenStorage.Email,
+			"account_id": tokenStorage.AccountID,
+			"plan_type":  planType,
+		},
+		Attributes: map[string]string{
+			"plan_type": planType,
+		},
+	}
+}
+
+// RequestCodexDeviceToken starts a Codex device code sign-in. The response
+// carries the verification URL and user_code to show; a background poller
+// exchanges and saves the credential like the localhost Codex flow, and
+// get-auth-status?state= reports wait, ok (with auth_id) or error.
+func (h *Handler) RequestCodexDeviceToken(c *gin.Context) {
+	ctx := context.Background()
+	ctx = PopulateAuthContext(ctx, c)
+
+	sessionProxyURL := oauthSessionProxyURLFromContext(c)
+	cfg := h.oauthConfigWithProxy(sessionProxyURL)
+	authSvc := newCodexDeviceOAuthService(cfg)
+
+	device, errDevice := authSvc.RequestDeviceCode(ctx)
+	if errDevice != nil {
+		log.Errorf("Failed to start Codex device flow: %s", redactSessionProxyInString(errDevice.Error(), sessionProxyURL))
+		message := "failed to start device authorization flow"
+		if errors.Is(errDevice, codex.ErrDeviceCodeUnavailable) {
+			message += ": " + codex.ErrDeviceCodeUnavailable.Error() + "; " + codexDeviceSignInHint
+		}
+		c.JSON(http.StatusInternalServerError, gin.H{"error": message})
+		return
+	}
+
+	state, errState := misc.GenerateRandomState()
+	if errState != nil {
+		log.Errorf("Failed to generate state parameter: %v", errState)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to generate state parameter"})
+		return
+	}
+
+	RegisterOAuthSessionWithProxy(state, codexDeviceSessionProvider, sessionProxyURL)
+	response := gin.H{
+		"status":     "ok",
+		"url":        codex.DeviceVerificationURL,
+		"state":      state,
+		"flow":       codexDeviceFlowName,
+		"user_code":  device.UserCode,
+		"expires_in": device.ExpiresIn(time.Now()),
+	}
+	bindOAuthSessionTarget(c, state, response)
+
+	go func() {
+		pollCtx, cancelPoll := context.WithCancel(ctx)
+		defer cancelPoll()
+		go watchOAuthSessionCancel(pollCtx, cancelPoll, state, codexDeviceSessionProvider)
+
+		bundle, errWait := authSvc.WaitForDeviceAuthorization(pollCtx, device)
+		if errWait != nil {
+			if !IsOAuthSessionPending(state, codexDeviceSessionProvider) {
+				return
+			}
+			if errors.Is(errWait, codex.ErrDeviceCodeExpired) {
+				SetOAuthSessionError(state, codexDeviceExpiredMessage)
+				return
+			}
+			log.Errorf("Codex device authentication failed: %s", redactSessionProxyInString(errWait.Error(), sessionProxyURL))
+			SetOAuthSessionError(state, redactSessionProxyInString(oauthSessionErrorWithCause("Codex device sign-in failed", errWait), sessionProxyURL))
+			return
+		}
+		if !IsOAuthSessionPending(state, codexDeviceSessionProvider) {
+			return
+		}
+
+		record := buildCodexOAuthRecord(bundle, authSvc.CreateTokenStorage(bundle))
+		savedPath, okSaved := h.commitAndCompleteBuiltinOAuthSession(ctx, state, codexDeviceSessionProvider, sessionProxyURL, record, "Failed to save authentication tokens", true)
+		if !okSaved {
+			return
+		}
+		fmt.Printf("Codex device authentication successful! Token saved to %s\n", savedPath)
+	}()
+
+	c.JSON(http.StatusOK, response)
 }
 
 func isIdentitylessOAuthProvider(provider string) bool {
