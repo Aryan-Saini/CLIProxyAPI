@@ -32,6 +32,9 @@ var (
 	errUnsupportedOAuthFlow   = errors.New("unsupported oauth provider")
 	errOAuthSessionNotPending = errors.New("oauth session is not pending")
 	errOAuthSessionExists     = errors.New("oauth session already exists")
+	// errOAuthDeviceSession rejects callbacks for device code sessions, which
+	// poll instead of reading a callback file.
+	errOAuthDeviceSession = errors.New("this sign-in uses a device code; no callback is expected")
 )
 
 // ErrSIWCCallbackRequiresV8 prevents legacy callback sinks from accepting SIWC codes.
@@ -53,6 +56,7 @@ type oauthSession struct {
 	Provider        string
 	Status          string
 	Source          string
+	Device          bool
 	ProxyURL        string
 	Metadata        map[string]any
 	SIWC            *siwcBindSession
@@ -113,6 +117,15 @@ func (s *oauthSessionStore) Register(state, provider string) {
 }
 
 func (s *oauthSessionStore) RegisterWithProxy(state, provider, proxyURL string) {
+	s.register(state, provider, proxyURL, false)
+}
+
+// RegisterDeviceWithProxy registers a device code session; callbacks for it are rejected.
+func (s *oauthSessionStore) RegisterDeviceWithProxy(state, provider, proxyURL string) {
+	s.register(state, provider, proxyURL, true)
+}
+
+func (s *oauthSessionStore) register(state, provider, proxyURL string, device bool) {
 	state = strings.TrimSpace(state)
 	provider = strings.ToLower(strings.TrimSpace(provider))
 	proxyURL = strings.TrimSpace(proxyURL)
@@ -129,6 +142,7 @@ func (s *oauthSessionStore) RegisterWithProxy(state, provider, proxyURL string) 
 		Provider:  provider,
 		Status:    "",
 		Source:    oauthSessionSourceBuiltin,
+		Device:    device,
 		ProxyURL:  proxyURL,
 		CreatedAt: now,
 		ExpiresAt: now.Add(s.ttl),
@@ -487,6 +501,11 @@ func RegisterOAuthSessionWithProxy(state, provider, proxyURL string) {
 	oauthSessions.RegisterWithProxy(state, provider, proxyURL)
 }
 
+// RegisterDeviceOAuthSessionWithProxy registers a built-in device code session.
+func RegisterDeviceOAuthSessionWithProxy(state, provider, proxyURL string) {
+	oauthSessions.RegisterDeviceWithProxy(state, provider, proxyURL)
+}
+
 func RegisterPluginOAuthSession(state, provider string, metadata map[string]any) error {
 	return oauthSessions.RegisterPlugin(state, provider, metadata)
 }
@@ -765,6 +784,8 @@ func WriteOAuthCallbackFileForPendingSession(authDir, provider, state, code, err
 	}
 	if session, ok := oauthSessions.Get(state); ok && session.SIWC != nil {
 		return "", ErrSIWCCallbackRequiresV8
+	} else if ok && session.Device {
+		return "", errOAuthDeviceSession
 	}
 	if !IsOAuthSessionPending(state, canonicalProvider) {
 		return "", errOAuthSessionNotPending

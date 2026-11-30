@@ -333,9 +333,7 @@ func (h *Handler) RequestAnthropicToken(c *gin.Context) {
 			Storage:  tokenStorage,
 			Metadata: metadata,
 		}
-		// The manual flow tracks the save outcome so get-auth-status returns auth_id,
-		// as the Codex flows do; the localhost flow keeps its original behavior.
-		savedPath, okSaved := h.commitAndCompleteBuiltinOAuthSession(ctx, state, "anthropic", sessionProxyURL, record, "Failed to save authentication tokens", manual)
+		savedPath, okSaved := h.commitAndCompleteBuiltinOAuthSession(ctx, state, "anthropic", sessionProxyURL, record, "Failed to save authentication tokens", false)
 		if !okSaved {
 			return
 		}
@@ -548,7 +546,7 @@ func (h *Handler) RequestCodexDeviceToken(c *gin.Context) {
 		return
 	}
 
-	RegisterOAuthSessionWithProxy(state, codexDeviceSessionProvider, sessionProxyURL)
+	RegisterDeviceOAuthSessionWithProxy(state, codexDeviceSessionProvider, sessionProxyURL)
 	response := gin.H{
 		"status":     "ok",
 		"url":        codex.DeviceVerificationURL,
@@ -705,7 +703,12 @@ func applyOAuthRecoveryTargetToRecord(target oauthRecoveryTarget, record *coreau
 	return true
 }
 
-func (h *Handler) commitAndCompleteBuiltinOAuthSession(ctx context.Context, state, sessionProvider, sessionProxyURL string, record *coreauth.Auth, failSaveMessage string, alwaysTrackOutcome bool) (string, bool) {
+// commitAndCompleteBuiltinOAuthSession saves record and completes the session with
+// its outcome, so get-auth-status reports auth_id, saved and adoption state for
+// every built-in flow. acceptSavedOnError keeps a save that wrote the file but
+// then failed (e.g. legacy cleanup) as a success with an adoption error instead
+// of failing the session; targeted relogins always behave that way.
+func (h *Handler) commitAndCompleteBuiltinOAuthSession(ctx context.Context, state, sessionProvider, sessionProxyURL string, record *coreauth.Auth, failSaveMessage string, acceptSavedOnError bool) (string, bool) {
 	if record == nil {
 		SetOAuthSessionError(state, failSaveMessage)
 		return "", false
@@ -743,17 +746,7 @@ func (h *Handler) commitAndCompleteBuiltinOAuthSession(ctx context.Context, stat
 		return "", false
 	}
 	savedPath, errSave := h.saveTokenRecord(ctx, record)
-	if !alwaysTrackOutcome && !isTargeted {
-		if errSave != nil {
-			log.Errorf("%s: %v", failSaveMessage, errSave)
-			FailOAuthSessionCommit(state, failSaveMessage)
-			return "", false
-		}
-		CompleteOAuthSession(state)
-		return savedPath, true
-	}
-
-	if errSave != nil && strings.TrimSpace(savedPath) == "" {
+	if errSave != nil && (strings.TrimSpace(savedPath) == "" || (!acceptSavedOnError && !isTargeted)) {
 		FailOAuthSessionCommit(state, failSaveMessage)
 		log.Errorf("%s: %v", failSaveMessage, errSave)
 		return "", false
@@ -1181,7 +1174,7 @@ func (h *Handler) RequestXAIToken(c *gin.Context) {
 		authURL = strings.TrimSpace(deviceFlow.VerificationURI)
 	}
 
-	RegisterOAuthSessionWithProxy(state, "xai", sessionProxyURL)
+	RegisterDeviceOAuthSessionWithProxy(state, "xai", sessionProxyURL)
 	response := gin.H{"status": "ok", "url": authURL, "state": state, "flow": "device"}
 	if userCode := strings.TrimSpace(deviceFlow.UserCode); userCode != "" {
 		response["user_code"] = userCode
@@ -1291,7 +1284,7 @@ func (h *Handler) RequestMetaToken(c *gin.Context) {
 		authURL = strings.TrimSpace(deviceFlow.VerificationURI)
 	}
 
-	RegisterOAuthSessionWithProxy(state, "meta", sessionProxyURL)
+	RegisterDeviceOAuthSessionWithProxy(state, "meta", sessionProxyURL)
 	response := gin.H{"status": "ok", "url": authURL, "state": state, "flow": "device"}
 	if userCode := strings.TrimSpace(deviceFlow.UserCode); userCode != "" {
 		response["user_code"] = userCode
@@ -1463,7 +1456,7 @@ func (h *Handler) requestKimiTokenWithDomain(c *gin.Context, domain string) {
 		authURL = deviceFlow.VerificationURI
 	}
 
-	RegisterOAuthSessionWithProxy(state, providerName, sessionProxyURL)
+	RegisterDeviceOAuthSessionWithProxy(state, providerName, sessionProxyURL)
 	response := gin.H{"status": "ok", "url": authURL, "state": state, "flow": "device"}
 	if userCode := strings.TrimSpace(deviceFlow.UserCode); userCode != "" {
 		response["user_code"] = userCode
@@ -1661,7 +1654,7 @@ func (h *Handler) GetAuthStatus(c *gin.Context) {
 				var hadPrevAuth bool
 				var prevVersion uint64
 				var prevEpoch uint64
-				if isTargeted && len(records) == 1 && records[0] != nil && h != nil && h.authManager != nil {
+				if len(records) == 1 && records[0] != nil && h != nil && h.authManager != nil {
 					if existing, okExisting := h.authManager.GetByID(records[0].ID); okExisting && existing != nil {
 						hadPrevAuth = true
 						prevVersion = existing.CredentialVersion
@@ -1677,7 +1670,8 @@ func (h *Handler) GetAuthStatus(c *gin.Context) {
 					c.JSON(http.StatusOK, gin.H{"status": "error", "error": "Failed to save authentication tokens"})
 					return
 				}
-				if isTargeted && len(records) == 1 && records[0] != nil {
+				// A single saved record reports auth_id; multi-record logins stay plain ok.
+				if len(records) == 1 && records[0] != nil {
 					record := records[0]
 					savedGrantHash := authGrantFingerprint(record)
 					var adopted bool
@@ -1698,7 +1692,7 @@ func (h *Handler) GetAuthStatus(c *gin.Context) {
 						}
 					}
 					var verifyErr string
-					if adopted && target.VerifyAfterLogin && h != nil && h.authManager != nil {
+					if adopted && isTargeted && target.VerifyAfterLogin && h != nil && h.authManager != nil {
 						if _, errVerify := h.authManager.VerifyInference(ctx, record.ID, target.VerifyModel); errVerify != nil {
 							verifyErr = coreauth.SanitizeRenewalMessage(errVerify.Error())
 						}
