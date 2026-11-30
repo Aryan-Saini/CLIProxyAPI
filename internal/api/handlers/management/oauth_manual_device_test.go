@@ -299,3 +299,69 @@ func TestCodexDeviceFlowCancelStopsPolling(t *testing.T) {
 		}
 	}
 }
+
+func TestBuiltinOAuthFlowsReportAuthID(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	authDir := t.TempDir()
+	claudeSvc := &targetedTestClaudeOAuthService{
+		authDir:     authDir,
+		email:       "local@example.com",
+		accountUUID: "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+		orgUUID:     "dddddddd-dddd-4ddd-8ddd-dddddddddddd",
+	}
+	origClaude := newClaudeOAuthService
+	newClaudeOAuthService = func(*config.Config, string) claudeOAuthService { return claudeSvc }
+	t.Cleanup(func() { newClaudeOAuthService = origClaude })
+	origXAI := newXAIOAuthService
+	newXAIOAuthService = func(*config.Config, string) xaiOAuthService {
+		return &targetedTestXAIOAuthService{email: "x@x.test", subject: "sub-x", accessToken: "xai-access"}
+	}
+	t.Cleanup(func() { newXAIOAuthService = origXAI })
+
+	h := NewHandlerWithoutConfigFilePath(&config.Config{AuthDir: authDir, Port: 8317}, coreauth.NewManager(nil, nil, nil))
+	router := gin.New()
+	router.GET("/v0/management/anthropic-auth-url", h.RequestAnthropicToken)
+	router.GET("/v0/management/xai-auth-url", h.RequestXAIToken)
+	router.GET("/v8/management/oauth/status", h.GetAuthStatus)
+
+	// Localhost Claude (its test double drops the callback file) and xAI device.
+	for _, path := range []string{"/v0/management/anthropic-auth-url", "/v0/management/xai-auth-url"} {
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, httptest.NewRequest(http.MethodGet, path, nil))
+		if w.Code != http.StatusOK {
+			t.Fatalf("%s status = %d: %s", path, w.Code, w.Body.String())
+		}
+		state, _ := decodeJSONBody(t, w)["state"].(string)
+		t.Cleanup(func() { CancelOAuthSession(state) })
+		status := pollOAuthStatusUntilDone(t, router, state)
+		authID, _ := status["auth_id"].(string)
+		if status["status"] != "ok" || authID == "" || status["saved"] != true {
+			t.Fatalf("%s completed status = %v, want ok with auth_id", path, status)
+		}
+		if _, errStat := os.Stat(filepath.Join(authDir, authID)); errStat != nil {
+			t.Fatalf("%s auth_id %s is not a saved file: %v", path, authID, errStat)
+		}
+	}
+}
+
+func TestOAuthCallbackRejectedForDeviceSession(t *testing.T) {
+	_, authDir, start := startCodexDevice(t, &codexDeviceTestService{block: true})
+	state := start["state"].(string)
+	h := NewHandlerWithoutConfigFilePath(&config.Config{AuthDir: authDir}, nil)
+	callbackRouter := gin.New()
+	callbackRouter.POST("/v0/management/oauth-callback", h.PostOAuthCallback)
+
+	w := postJSON(callbackRouter, "/v0/management/oauth-callback", `{"provider":"codex","state":"`+state+`","code":"stray"}`)
+	if w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "device code") {
+		t.Fatalf("callback to device session = %d %s, want 409 device code error", w.Code, w.Body.String())
+	}
+	entries, _ := os.ReadDir(authDir)
+	for _, entry := range entries {
+		if strings.HasPrefix(entry.Name(), ".oauth-") {
+			t.Fatalf("callback file %s left behind for a device session", entry.Name())
+		}
+	}
+	if !IsOAuthSessionPending(state, "codex") {
+		t.Fatal("rejected callback should leave the device session pending")
+	}
+}

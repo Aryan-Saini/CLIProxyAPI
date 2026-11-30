@@ -134,11 +134,14 @@ func TestDevinRemoteOAuthFlow(t *testing.T) {
 	for {
 		w = httptest.NewRecorder()
 		router.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/get-auth-status?state="+start.State, nil))
-		var status map[string]string
+		var status map[string]any
 		if errDecode := json.Unmarshal(w.Body.Bytes(), &status); errDecode != nil {
 			t.Fatal(errDecode)
 		}
 		if status["status"] == "ok" {
+			if authID, _ := status["auth_id"].(string); authID == "" || status["saved"] != true {
+				t.Fatalf("completed status lacks auth_id/saved: %v", status)
+			}
 			break
 		}
 		if status["status"] == "error" {
